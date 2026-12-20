@@ -1,0 +1,4 @@
+interface:
+  display_name: "学术-零token自动化轮询与通知"
+  short_description: "本机轮询远程试验并合并终态通知，支持独立轻量模型会话筛选"
+  default_prompt: "用 $academic-zero-token-polling-notification 为远程实验配置终态轮询与自动通知。"

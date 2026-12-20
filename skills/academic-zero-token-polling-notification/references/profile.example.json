@@ -1,0 +1,17 @@
+{
+  "project": "example-training",
+  "ssh_host": "research-server",
+  "remote_root": "/path/to/project",
+  "remote_script": "tools/poll_terminal.py",
+  "logs": ["runs/terminal_events.jsonl"],
+  "thread": "00000000-0000-0000-0000-000000000000",
+  "filter_thread": null,
+  "poll_seconds": 60,
+  "batch_seconds": 120,
+  "filter_timeout_seconds": 900,
+  "success_statuses": ["COMPLETED"],
+  "job_terminal_statuses": ["COMPLETED", "FAILED", "CANCELLED"],
+  "queue_terminal_statuses": ["COMPLETED", "FAILED", "STOPPED"],
+  "owner_file": null,
+  "process_arg": null
+}
