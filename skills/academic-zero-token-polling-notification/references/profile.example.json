@@ -9,6 +9,7 @@
   "poll_seconds": 60,
   "batch_seconds": 120,
   "filter_timeout_seconds": 900,
+  "owner_timeout_seconds": 900,
   "success_statuses": ["COMPLETED"],
   "job_terminal_statuses": ["COMPLETED", "FAILED", "CANCELLED"],
   "queue_terminal_statuses": ["COMPLETED", "FAILED", "STOPPED"],

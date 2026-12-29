@@ -62,10 +62,36 @@ By default, the monitor waits 60 seconds after each poll and batches routine res
 
 Polling, batching and queue submission use no model tokens. Model turns for triage and follow-up consume normal usage. A successful queue command does not guarantee that the thread has resumed. Check uncertain deliveries before retrying. The local machine must be awake for timely polling. Keep unsent log records available during disconnections.
 
+## Delivery and recovery
+
+Use `--status` for a read-only check. A successful submission sets `wakes.owner.stage` to `queued`, even when resume returns a warning. Reading a page with `--inbox owner` marks its entries as `read`. The owner's explicit `--ack` records `accepted` in `last_ack.owner`. Verify the actual job separately.
+
+To enable timeout recovery, use a compatible local Codex app-server daemon and install the optional client in the local skill directory. The monitor uses the default local Unix socket.
+
+```sh
+python3 -m pip install --target "$dest/scripts/.deps" 'websockets==15.0.1'
+codex app-server daemon version
+```
+
+After `owner_timeout_seconds` (default 900), the monitor checks an unread notification up to three times with increasing delays. It can resume an unloaded thread only when the exact queued message is first. It requests a start by that same ID only after checking the thread is idle and the item is still first. It never resends automatically. An unacknowledged read, missing ID or incompatible service leaves the work pending and raises a local warning. See [inbox states](skills/academic-zero-token-polling-notification/references/inbox.md). Updating the installed skill does not migrate project copies or running services.
+
+## Continue work on the server
+
+Use an existing remote queue whenever possible. For a single Slurm successor, copy [submit_successor.py](skills/academic-zero-token-polling-notification/scripts/submit_successor.py) to the remote project. While the predecessor is active, preview the dependency from the project root.
+
+```sh
+python3 tools/submit_successor.py --after 12345 --minutes 60 --gpus 1 \
+  --partition gpu --guard bin/check-next --run bin/run-next
+```
+
+Add `--submit` only for a preauthorized step with reserved resources and no open decisions. The project must provide two executable files. The guard receives the phase (`submit` or `start`), predecessor ID, minutes, GPU count and absolute runner path. It must reject unauthorized, duplicate, over-budget or unsafe work and check the checkpoint at startup. The runner executes one fixed step in the allocation without arguments. The helper submits its own single-node batch script, ignoring inherited `SBATCH_*` options and runner directives.
+
+Slurm enforces [afterok](https://slurm.schedmd.com/sbatch.html) independently of local sleep. The helper registers the intent under `.monitor-successors/` before submission. Reuse the same persistent project root. A lost reply triggers a lookup by job name without resubmission. Check the scheduler and project ledger before acting on any notification. See the [guard contract and limitations](skills/academic-zero-token-polling-notification/references/continuation.md).
+
 ## Offline tests
 
 ```sh
 python3 -B -m unittest discover -s tests -v
 ```
 
-Tests use synthetic events and a simulated queue. They require neither network access nor a running Codex thread.
+Tests use synthetic events, a simulated Codex queue and stand-in Slurm commands. They require neither network access nor a running Codex thread.

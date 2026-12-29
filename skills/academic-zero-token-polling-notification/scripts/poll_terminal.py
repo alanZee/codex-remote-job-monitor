@@ -59,7 +59,8 @@ def load_profile(path):
     success = profile.get("success_statuses", ["COMPLETED"])
     if not isinstance(success, list) or not all(token(item) for item in success):
         raise ValueError("success_statuses must be an explicit list.")
-    for setting, minimum in (("batch_seconds", 0), ("filter_timeout_seconds", 1)):
+    for setting, minimum in (("batch_seconds", 0), ("filter_timeout_seconds", 1),
+                             ("owner_timeout_seconds", 1)):
         if setting in profile and (type(profile[setting]) is not int or profile[setting] < minimum):
             raise ValueError(f"Invalid {setting}.")
     if profile.get("filter_thread"):
@@ -232,6 +233,8 @@ def urgent(row, profile):
 
 def assign(state, entry, lane):
     state["sequence"] = state.get("sequence", 0) + 1
+    entry.pop("read_at", None)
+    entry.pop("read_ticket", None)
     entry.update(lane=lane, seq=state["sequence"], added=time.time())
 
 
@@ -268,6 +271,14 @@ def inbox(state, lane, page):
     if wake and (visible or (not items and page == 1)):
         numbers = ",".join(str(e["seq"]) for e in visible) or "empty"
         receipt = f"{lane}:{wake['ticket']}:{end}:{numbers}"
+        if any(e.get("read_ticket") != wake["ticket"] for e in visible) or "read_at" not in wake:
+            wake.update(stage="read", read_at=now(), progress=time.time())
+            wake.pop("recovery", None)
+        if not visible:
+            wake["empty_read"] = True
+        for entry in visible:
+            if entry.get("read_ticket") != wake["ticket"]:
+                entry.update(read_ticket=wake["ticket"], read_at=wake["read_at"])
     totals = Counter(e["event"].get("status") or e["event"]["event"] for e in items)
     return {"count": len(items), "by_status": dict(totals.most_common(8)),
             "receipt": receipt, "page": page, "pages": (len(items) + 7) // 8,
@@ -285,6 +296,9 @@ def acknowledge(state, receipt, forward):
     if (len(visible) > 8 or len(items) != len(visible) or max(visible, default=0) > end
             or (not visible and end != 0) or end > state.get("sequence", 0)):
         raise ValueError("回执已过期或编号无效，请重新查询。")
+    if (wake.get("stage") != "read" or (not visible and not wake.get("empty_read"))
+            or any(e.get("read_ticket") != wake["ticket"] for e in items)):
+        raise ValueError("请先用 --inbox 读取待接手的这一页。")
     if lane == "owner" and forward is not None:
         raise ValueError("负责人只需确认，无须转发。")
     if lane == "filter" and forward is None:
@@ -296,27 +310,125 @@ def acknowledge(state, receipt, forward):
         selected = {int(n) for n in forward.split(",")}
         if not selected.issubset(visible):
             raise ValueError("所选序号不属于本页。")
+    accepted = now()
     for entry in items:
         if entry["seq"] in selected:
             assign(state, entry, "owner")
             entry["forwarded"] = True
         elif lane == "owner":
-            entry["delivery"] = "handled"
+            entry.update(delivery="handled", accepted_at=accepted)
         elif forward == "none":
             entry["delivery"] = "filtered"
     # 已有分页待办时复用本次唤醒。读后才新增的事件由下一轮单独提醒。
     remaining = pending(state, lane)
     more = any(e["seq"] <= end for e in remaining)
+    state.setdefault("last_ack", {})[lane] = {
+        "ticket": wake["ticket"], "queued_at": wake.get("queued_at"),
+        "read_at": wake["read_at"], "at": accepted, "count": len(visible),
+        "stage": "accepted" if lane == "owner" else "reviewed"}
     if not more:
         del state["wakes"][lane]
+    else:
+        wake["progress"] = time.time()
+        wake.pop("recovery", None)
     return {"acknowledged": receipt, "pending": len(remaining), "read_inbox_again": more}
+
+
+def resume_head(rpc, thread, message_id):
+    """只恢复原队首。服务端仍以原消息 ID 执行，不能改为无 ID 启动。"""
+    def at_head():
+        rows = rpc("thread/queue/list", {"threadId": thread, "limit": 1})["data"]
+        return bool(rows) and rows[0]["id"] == message_id
+
+    if not at_head():
+        return "not_at_head"
+    info = rpc("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
+    if info["id"] != thread:
+        return "wrong_thread"
+    if info["status"]["type"] == "notLoaded":
+        info = rpc("thread/resume", {"threadId": thread, "excludeTurns": True})["thread"]
+    if info["id"] != thread or info["status"]["type"] != "idle":
+        return "busy"
+    if not at_head():
+        return "not_at_head"
+    rpc("thread/queue/start", {"threadId": thread, "queuedSubmissionId": message_id})
+    return "start_requested"
+
+
+def recover_message(thread, message_id):
+    """连接本机已有服务。没有兼容接口时保留原提醒，不另起模型或补发。"""
+    # 可选依赖只装在本机技能目录，不改动已有 Python 环境。
+    deps = str(Path(__file__).resolve().parent / ".deps")
+    if Path(deps).is_dir() and deps not in sys.path:
+        sys.path.insert(0, deps)
+    try:
+        from websockets.sync.client import unix_connect
+        from websockets.exceptions import WebSocketException
+    except ImportError:
+        return "missing_websockets"
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    sock = home / "app-server-control/app-server-control.sock"
+    try:
+        with unix_connect(str(sock), open_timeout=3, close_timeout=1, proxy=None) as ws:
+            deadline = time.monotonic() + 8
+            serial = 0
+
+            def rpc(method, params):
+                nonlocal serial
+                serial += 1
+                ws.send(json.dumps(dict(id=serial, method=method, params=params)))
+                while time.monotonic() < deadline:
+                    response = json.loads(ws.recv(timeout=max(0, deadline - time.monotonic())))
+                    if response.get("id") == serial and "method" not in response:
+                        if "error" in response:
+                            raise RuntimeError("Codex RPC rejected")
+                        return response["result"]
+                raise TimeoutError
+
+            rpc("initialize", {"clientInfo": {"name": "remote_job_monitor", "version": "1"},
+                               "capabilities": {"experimentalApi": True}})
+            ws.send('{"method":"initialized"}')
+            return resume_head(rpc, thread, message_id)
+    except (WebSocketException, OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return "check_service"
+
+
+def recover_owner(path, state, profile):
+    wake = state["wakes"]["owner"]
+    timeout = profile.get("owner_timeout_seconds", 900)
+    current = time.time()
+    if current - wake.get("progress", wake["since"]) < timeout:
+        return
+    if wake.get("stage") == "read":
+        reason = "ack_overdue"
+    elif not wake.get("message_id"):
+        reason = "check_delivery"
+    elif current < wake.get("next_check", 0):
+        return
+    elif wake.get("recovery") in ("start_requested", "start_unconfirmed"):
+        reason = "start_unconfirmed"
+    elif wake.get("attempts", 0) >= 3:
+        reason = "check_owner"
+    else:
+        # 先登记，进程在 RPC 后中断时也不立即重复操作。
+        wake["attempts"] = wake.get("attempts", 0) + 1
+        wake["next_check"] = current + timeout * (2 ** (wake["attempts"] - 1))
+        save(path, state)
+        reason = recover_message(profile["thread"], wake["message_id"])
+    if wake.get("recovery") != reason:
+        print(f"Owner ticket {wake['ticket']}: {reason}. Check --status.", file=sys.stderr, flush=True)
+    wake["recovery"] = reason
 
 
 def deliver_ready(path, state, profile, codex):
     route(state, profile)
     for lane in ("owner", "filter"):
         items = pending(state, lane)
-        if not items or lane in state["wakes"]:
+        if not items:
+            continue
+        if lane in state["wakes"]:
+            if lane == "owner" and codex is not None:
+                recover_owner(path, state, profile)
             continue
         if codex is None:
             for page in range(1, (len(items) + 7) // 8 + 1):
@@ -332,12 +444,13 @@ def deliver_ready(path, state, profile, codex):
         target = profile["thread"] if lane == "owner" else profile["filter_thread"]
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--state-dir",
                              str(path.parent.resolve()), "--inbox", lane])
-        action = ("核对最新状态，按原授权接续。处理后以 --ack 回执确认已读版本。"
+        action = ("先核对远端是否已自动接续，勿重复提交。确认接手本页后用 --ack 回执。"
                   if lane == "owner" else
                   "仅筛选仍需负责人处理的序号，用 --ack 回执 --forward 序号列表或 none。禁止操作试验。")
         message = (f"[{profile['project']} 终态摘要] 请运行 {command} 。"
                    f"{action} 将 --inbox {lane} 替换为 --ack 和返回的 receipt。回执只覆盖本页。read_inbox_again 为 true 时继续读第一页，空批次有回执也需确认。")
-        wake = {"ticket": ticket, "since": time.time(), "delivery": ATTEMPT_INCOMPLETE}
+        wake = {"ticket": ticket, "since": time.time(), "stage": "unconfirmed",
+                "delivery": ATTEMPT_INCOMPLETE}
         state["wakes"][lane] = wake
         save(path, state)
         try:
@@ -345,6 +458,10 @@ def deliver_ready(path, state, profile, codex):
                                     capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
             output = (result.stdout + "\n" + result.stderr).strip()
             if result.returncode == 0:
+                wake.update(stage="queued", queued_at=now())
+                match = re.search(r"Queued message ([0-9a-f-]{36}) for thread " + re.escape(target) + r"\.", output)
+                if match:
+                    wake["message_id"] = match[1]
                 wake["delivery"] = ("queued_with_warning" if "warn" in output.lower()
                                     else "queued_resume_unconfirmed")
             wake.update(returncode=result.returncode, cli_output=output[-500:])
@@ -367,6 +484,8 @@ def control(args, path):
         state = json.loads(path.read_text())
         if args.inbox:
             result = inbox(state, args.inbox, args.page)
+            if result["receipt"]:
+                save(path, state)
         elif args.ack:
             result = acknowledge(state, args.ack, args.forward)
             save(path, state)
@@ -374,6 +493,8 @@ def control(args, path):
             lane, ticket = args.retry.split(":")
             if lane not in ("filter", "owner") or lane not in state.get("wakes", {}):
                 raise ValueError("该角色没有待核实的提醒。")
+            if state["wakes"][lane].get("stage") == "read":
+                raise ValueError("摘要已读取，请核对原收件箱并接手，不再重复投递。")
             if str(state["wakes"][lane]["ticket"]) != ticket:
                 raise ValueError("投递编号已失效，请重新核实状态。")
             del state["wakes"][lane]
@@ -381,7 +502,7 @@ def control(args, path):
             result = {"retry_next_poll": lane}
         else:
             result = {key: state.get(key) for key in (
-                "pid", "last_attempt", "last_success", "poll_error", "ignored_records", "owner", "wakes")}
+                "pid", "last_attempt", "last_success", "poll_error", "ignored_records", "owner", "wakes", "last_ack")}
             result["pending"] = {lane: len(pending(state, lane)) for lane in ("owner", "filter")}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -403,7 +524,7 @@ def local_main(args):
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     binding = {key: value for key, value in profile.items()
                if key not in ("poll_seconds", "batch_seconds", "filter_timeout_seconds",
-                              "success_statuses", "filter_thread")}
+                              "success_statuses", "filter_thread", "owner_timeout_seconds")}
     with (directory / (name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with state_lock(path):

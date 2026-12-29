@@ -37,10 +37,23 @@ python3 poll_terminal.py --state-dir monitor-state --ack filter:18:21:18,19,20,2
 
 过滤时，`--forward 18,21` 仅转交两项，其余项继续待处理。仅在确认当前页的每条记录均已被处理或无需干预时，才用 `--forward none`。缺乏证据时用 `--forward all` 转交本页。回执过期或超时转交后重新查询，勿猜测或手写回执。
 
-## 投递异常
+## 负责人投递与超时
 
-用 `python3 poll_terminal.py --state-dir monitor-state --status` 查看心跳、错误、未处理数量及唤醒状态。不要将完整的 `relay.json` 贴进模型上下文。预览状态加 `--preview`。
+用 `python3 poll_terminal.py --state-dir monitor-state --status` 做只读检查。观察 `last_success`、`poll_error`、`pending`、`wakes` 和 `last_ack`。诊断时避免用 `--inbox` 代替状态查询，因为读取会登记当前页已读。预览状态加 `--preview`。
 
-- `queued_resume_unconfirmed` 表示命令执行成功，实际唤醒看接收端。`queued_with_warning` 需要查看 CLI 警告。
-- `check_delivery` 表示投递中断、超时或返回非零。先核实目标队列，避免重复发送。确认未入队时，可用 `--retry owner:12` 或 `--retry filter:18` 放行一次补发，编号取自当前 `wakes` 中的 `ticket`。
-- 负责人收件箱在回执前持续合并，未确认不会自动反复唤醒。旧代理未确认、负责人长期离线或程序崩溃时，检查 `--status` 和 `--inbox owner` 接续。切换过滤会话前先完成原会话待办及回执。
+| 状态 | 证据与边界 |
+|---|---|
+| `unconfirmed` | 发送意图已写入。中断、CLI 超时或非零返回时，核对实际队列。 |
+| `queued` | CLI 入队成功，记录 `queued_at`。即使 `queued_with_warning` 也可能已入队。 |
+| `read` | 有人用 `--inbox` 读取了本页，记录 `read_at`。只能确认所读条目，后来合并的条目仍待办。 |
+| `accepted` | 负责人明确执行本页 `--ack`，最近一次接手见 `last_ack.owner`，单条记录见 `accepted_at`。过滤会话的 `reviewed` 不计作负责人接手。训练状态以实际作业和产物为准。 |
+
+默认 `owner_timeout_seconds=900`。首次超时后，未读提醒按原消息 ID 最多检查三次，后两次间隔分别为一倍、两倍超时时间。只在本机服务确认原消息仍是队首时尝试恢复该线程。线程空闲且复查仍为原队首，才按原 ID 请求启动。请求成功后不二次启动。不会复制消息、越过队首或打断正在工作的会话。过滤会话沿用独立的超时转交规则。
+
+查看 `wakes.owner.recovery` 和托管服务的错误日志：
+
+- `busy`、`not_at_head` 表示会话忙或原消息不在队首。`start_requested` 表示已请求启动，待收件箱读取验证。超时后仍未读取会标记 `start_unconfirmed`。
+- `ack_overdue` 表示已读但未确认接手，保留待办并告警，先核对远端运行状态，再读原收件箱接手。
+- `check_delivery`、`check_service`、`missing_websockets`、`check_owner` 等提示需核对原投递、接收端、可选依赖或负责人。没有可确认的原消息 ID 时不会自动补发。仅在查明未入队且未读取时，按当前票号用 `--retry owner:12` 或 `--retry filter:18` 手动允许一次补发。
+
+恢复依赖本机 Codex 服务的 Unix 套接字与兼容的 `thread/queue/list`、`thread/read`、`thread/resume`、`thread/queue/start` 接口。缺少兼容接口时保留待办和异常状态。客户端恢复失败时，本机不会替代远端启动作业。

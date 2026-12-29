@@ -41,3 +41,16 @@ python3 poll_terminal.py --state-dir monitor-state --status --preview
 ```
 
 再按[托管说明](services.md)加载常驻实例。默认每轮结束后等待 60 秒。预览和正式实例分别使用 `preview.json` 和 `relay.json`。首次正式查询建立自己的起点，建议在试验启动前完成。已运行的任务需另外核对接入前的终态。每个实例在 SSH 恢复后从已保存的游标续读。
+
+## 启用原消息恢复
+
+本机执行轮询的 Python 需能导入 `websockets`（已测 15.0.1）。如需隔离安装，在本机技能根目录运行以下命令。已有兼容依赖时无需重复安装。
+
+```sh
+python3 -m pip install --target scripts/.deps 'websockets==15.0.1'
+codex app-server daemon version
+```
+
+只连接本机已有的默认服务套接字。可用 `owner_timeout_seconds` 设置负责人超时时间（正整数秒）。[投递与恢复](inbox.md)说明各状态含义。按[远端接续](continuation.md)单独配置已授权作业的依赖。本机休眠期间仍可能延迟收信。
+
+更新安装目录不会改变正在运行的进程或其他目录的脚本副本。先核实托管命令和实际导入路径。标准实例保留原状态目录并按原托管方法重新加载。自行调用 `deliver_ready` 后就退出的旧适配器需要改为持续轮询直至回执，使用同一状态锁，避免在收件箱读取后覆盖回执。不要直接覆盖不兼容的适配器或在另一目录重复启动。

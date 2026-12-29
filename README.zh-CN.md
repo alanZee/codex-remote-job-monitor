@@ -62,10 +62,36 @@ python3 "$dest/scripts/poll_terminal.py" --profile monitor.json --state-dir moni
 
 轮询、合并和通知入队不调用模型。筛选和后续处理产生的模型回合正常计入用量。入队成功后，会话可能仍在等待唤醒。投递结果不确定时，先核对接收情况再补发。本机需保持唤醒才能及时轮询，断线期间请保留尚未读取的远程日志。
 
+## 投递与超时恢复
+
+只读检查用 `--status`。CLI 成功入队时，`wakes.owner.stage` 为 `queued`，即使唤醒出现警告也可能已入队。执行 `--inbox owner` 会将当前页记为 `read`。负责人明确执行 `--ack` 后，`last_ack.owner` 记录 `accepted`。训练进度仍须另查实际作业。
+
+要使用超时恢复，需有兼容的本机 Codex 后台服务，并在本机技能目录安装可选客户端。监控程序使用默认的本机 Unix 套接字。
+
+```sh
+python3 -m pip install --target "$dest/scripts/.deps" 'websockets==15.0.1'
+codex app-server daemon version
+```
+
+提醒超过 `owner_timeout_seconds`（默认 900 秒）未读后，程序逐渐延长间隔，最多检查三次。仅当原消息仍在队首时，才尝试恢复未加载的会话。确认会话空闲、复查原消息仍在队首后，才按原 ID 请求启动。不会自动重发。已读未接手、缺少消息 ID 或服务不兼容时，待办仍保留并在本机告警。详见[收件箱状态](skills/academic-zero-token-polling-notification/references/inbox.md)。更新安装版不会自动迁移项目副本或已启动的服务。
+
+## 远端自动接续
+
+优先使用远端已有队列。单个 Slurm 后继作业可将 [submit_successor.py](skills/academic-zero-token-polling-notification/scripts/submit_successor.py) 复制到远端项目。在前置作业仍运行时，从项目根目录预览依赖。
+
+```sh
+python3 tools/submit_successor.py --after 12345 --minutes 60 --gpus 1 \
+  --partition gpu --guard bin/check-next --run bin/run-next
+```
+
+仅在下一段已获授权、已有资源预留且无需新决策时加 `--submit`。项目须提供两个可执行文件。检查程序接收阶段（`submit` 或 `start`）、前置 ID、分钟数、GPU 数和执行入口绝对路径，必须拒绝越权、重复、超额或存在风险的任务，并在启动时核对检查点。执行入口不接收参数，在分配内运行固定的一段。工具提交自己的单节点批脚本，不继承 `SBATCH_*` 选项或执行入口中的调度指令。
+
+Slurm 按 [afterok](https://slurm.schedmd.com/sbatch.html) 处理依赖，不受本机睡眠影响。提交前工具先在 `.monitor-successors/` 登记，后续须沿用同一持久项目根目录。回执丢失时按作业名核查，禁止自动重投。收到通知后先查调度器和账本。详见[检查接口和适用范围](skills/academic-zero-token-polling-notification/references/continuation.md)。
+
 ## 离线测试
 
 ```sh
 python3 -B -m unittest discover -s tests -v
 ```
 
-测试使用合成事件和模拟队列，可在离线环境运行，无需启动 Codex 会话。
+测试使用合成事件、模拟 Codex 队列和模拟 Slurm 命令，可在离线环境运行，无需启动 Codex 会话。

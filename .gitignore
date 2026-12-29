@@ -12,3 +12,5 @@ preview.json
 *.plist
 *.service
 *.jsonl
+.deps/
+.monitor-successors/
